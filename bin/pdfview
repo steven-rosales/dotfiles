@@ -36,6 +36,7 @@ THEMES = {"original": None, "paper": (0x5F4B32, 0xFBF0D9), "dark": "dark"}
 DARK_PAPER, DARK_TEXT = 0x202124, 0xFFFFFF
 CACHE = os.path.expanduser("~/.cache/pdfview")
 ZOOM_STEP = 1.2
+PAN_STEP = 1 / 25  # share of the window width one sideways key moves; the wheel moves half that
 MAX_ZOOM = 3  # times the window width
 TOKEN = re.compile(r"\x1b\[<\d+;\d+;\d+[Mm]|\x1b\[[0-9;?]*[~A-Za-z]|\x1bO[A-Za-z]|\x1b|.", re.S)
 HELP = [
@@ -514,9 +515,9 @@ class Reader:
         if key in ("q", "Q", "\x1b", "\x03"):
             return "quit"
         if key in ("l", "\x1b[C") and sideways:
-            self.pan(w // 5)
+            self.pan(max(1, round(w * PAN_STEP)))
         elif key in ("h", "\x1b[D") and sideways:
-            self.pan(-(w // 5))
+            self.pan(-max(1, round(w * PAN_STEP)))
         elif key in ("l", "n", "\x1b[C"):
             self.turn(1)
         elif key in ("h", "p", "\x1b[D"):
@@ -593,7 +594,7 @@ class Reader:
                 else:
                     self.scroll(wheel * self.t.area[1] // 8)
             if side and not self.spread:
-                self.pan(side * self.t.area[0] // 10)
+                self.pan(side * max(1, round(self.t.area[0] * PAN_STEP / 2)))
             if full or before != (self.page, self.xoff, self.yoff, self.zoom, self.spread, self.theme):
                 self.draw(wipe=full)
                 self.save()
