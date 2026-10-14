@@ -1,0 +1,667 @@
+#!/usr/bin/env -S sh -c 'exec "$HOME/.local/share/pdfview/venv/bin/python" "$0" "$@"'
+"""Read PDFs in WezTerm as real pages.
+
+  pdfview book.pdf [page]   open a book (it reopens where you stopped)
+  pdfview [folder]          pick a book from a folder (default: this folder)
+
+Press ? while reading to see the keys. Pages are drawn by PyMuPDF (installed in
+~/.local/share/pdfview/venv) at the window's exact pixel size and shown with the
+iTerm2 image protocol. Position, zoom and colours are kept in ~/.local/state/pdfview.
+"""
+
+import base64
+import json
+import os
+import re
+import select
+import signal
+import sys
+import termios
+import time
+import traceback
+import tty
+
+import numpy as np
+import pymupdf
+
+STATE = os.path.expanduser("~/.local/state/pdfview/state.json")
+# Ubuntu's output reaches WezTerm through Windows' ConPTY, which passes images
+# straight on but draws text and cursor moves on its own frames: wait this long
+# after a cursor move before sending an image.
+FRAME = 0.04
+# Page colours. "paper" tints black to brown and white to cream, the warm sepia of
+# e-reader apps. "dark" is drawn by dark_page(): charcoal paper and off-white text.
+THEMES = {"original": None, "paper": (0x5F4B32, 0xFBF0D9), "dark": "dark"}
+# Charcoal (Google's dark-surface grey) paper with pure white text.
+DARK_PAPER, DARK_TEXT = 0x202124, 0xFFFFFF
+CACHE = os.path.expanduser("~/.cache/pdfview")
+ZOOM_STEP = 1.2
+MAX_ZOOM = 3  # times the window width
+TOKEN = re.compile(r"\x1b\[<\d+;\d+;\d+[Mm]|\x1b\[[0-9;?]*[~A-Za-z]|\x1bO[A-Za-z]|\x1b|.", re.S)
+HELP = [
+    "n                next page            p                previous page",
+    "→ l / ← h        next / previous page; when zoomed past the width, move sideways",
+    "↓ j  wheel       scroll down          ↑ k  wheel       scroll up",
+    "Space PgDn       down a screen        Backspace PgUp   up a screen",
+    "+ =              zoom in              -                zoom out",
+    "w                fit width            0                fit page",
+    "Shift+wheel      move sideways",
+    "m                colours: original, paper, dark",
+    "d                one or two pages     t                contents",
+    "g                go to page           Home End         first, last page",
+    "q                close the book",
+]
+
+
+def out(s):
+    sys.stdout.write(s)
+    sys.stdout.flush()
+
+
+def dark_table():
+    """Every colour (7 bits a channel) mapped to dark mode, built once and cached.
+
+    Lightness flips and hue stays, so black text turns off-white and red stays red.
+    Dim colours (shaded boxes) lose most of their saturation and become quiet
+    surfaces a little lighter than the paper; bright ones (coloured text) gain a
+    little, so they stay vivid next to the white text.
+    Mid-tones get a lift, which thickens the light strokes so text reads crisper.
+    """
+    path = os.path.join(CACHE, f"dark-{DARK_PAPER:06x}-{DARK_TEXT:06x}-v2.npy")
+    try:
+        return np.load(path)
+    except (OSError, ValueError):
+        pass
+    levels = (np.arange(128, dtype=np.float32) * 2 + 1) / 255
+    c = np.stack(np.meshgrid(levels, levels, levels, indexing="ij"), -1).reshape(-1, 3)
+    inv = np.clip(c + (1 - c.max(-1, keepdims=True) - c.min(-1, keepdims=True)), 0, 1)
+    light = (inv.max(-1, keepdims=True) + inv.min(-1, keepdims=True)) / 2
+    grey = inv.mean(-1, keepdims=True)
+    inv = grey + (0.3 + 0.9 * light) * (inv - grey)
+    inv = np.clip(inv + 0.6 * inv * inv * (1 - inv), 0, 1)
+    paper, text = (np.array([(h >> 16) & 255, (h >> 8) & 255, h & 255], np.float32) / 255
+                   for h in (DARK_PAPER, DARK_TEXT))
+    table = ((paper + inv * (text - paper)) * 255 + 0.5).astype(np.uint8)
+    os.makedirs(CACHE, exist_ok=True)
+    np.save(path, table)
+    return table
+
+
+def dark_page(pix, page, clip, scale, table):
+    """A rendered page in dark mode, slightly sharpened. Photos keep their colours
+    (just dimmed); mostly-white pictures such as diagrams and scans go dark too."""
+    a = np.frombuffer(pix.samples, np.uint8).reshape(pix.height, pix.width, pix.n)[..., :3]
+    out = table[((a[..., 0].astype(np.uint32) >> 1) << 14)
+                | ((a[..., 1].astype(np.uint32) >> 1) << 7) | (a[..., 2] >> 1)]
+    x = out.astype(np.int16)
+    blur = x.copy()
+    blur[1:-1, 1:-1] = (x[:-2, 1:-1] + x[2:, 1:-1] + x[1:-1, :-2] + x[1:-1, 2:] + 4 * x[1:-1, 1:-1]) >> 3
+    out = np.clip(x + ((x - blur) >> 1), 0, 255).astype(np.uint8)
+    for info in page.get_image_info():
+        b = pymupdf.Rect(info["bbox"]) & clip
+        if b.is_empty:
+            continue
+        x0, y0 = max(int((b.x0 - clip.x0) * scale), 0), max(int((b.y0 - clip.y0) * scale), 0)
+        x1, y1 = int((b.x1 - clip.x0) * scale), int((b.y1 - clip.y0) * scale)
+        region = a[y0:y1, x0:x1]
+        if region.size and region.mean() < 190:
+            out[y0:y1, x0:x1] = (region * 0.92).astype(np.uint8)
+    return pymupdf.Pixmap(pymupdf.csRGB, pix.width, pix.height, np.ascontiguousarray(out).tobytes(), 0)
+
+
+def load_state():
+    # fall back to the daily backup if the state file is unreadable
+    state = {}
+    for path in (STATE, STATE + ".bak"):
+        try:
+            with open(path) as f:
+                state = json.load(f)
+            break
+        except (OSError, ValueError):
+            pass
+    state.setdefault("books", {})
+    state.setdefault("theme", "original")
+    # carry over pages saved by the first version of this reader
+    try:
+        with open(os.path.join(os.path.dirname(STATE), "pages.json")) as f:
+            for path, page in json.load(f).items():
+                state["books"].setdefault(path, {"page": page})
+    except (OSError, ValueError):
+        pass
+    return state
+
+
+def write_json(path, data):
+    """Write to a temporary file and swap it in, so a killed tab never leaves half a file."""
+    with open(path + ".tmp", "w") as f:
+        json.dump(data, f, indent=1)
+    os.replace(path + ".tmp", path)
+
+
+def save_state(state):
+    os.makedirs(os.path.dirname(STATE), exist_ok=True)
+    write_json(STATE, state)
+    # keep a copy that is refreshed at most once a day
+    try:
+        stale = time.time() - os.path.getmtime(STATE + ".bak") > 86400
+    except OSError:
+        stale = True
+    if stale:
+        write_json(STATE + ".bak", state)
+
+
+class Term:
+    """Raw keyboard input, window measurements and image placement."""
+
+    def __init__(self):
+        self.fd = sys.stdin.fileno()
+        self.resized = False
+        self.cols, self.rows = 80, 24
+        self.cell = (10, 20)
+
+    def __enter__(self):
+        self.old = termios.tcgetattr(self.fd)
+        signal.signal(signal.SIGWINCH, lambda *_: setattr(self, "resized", True))
+        tty.setraw(self.fd)
+        # alternate screen, hidden cursor, mouse wheel reporting
+        out("\x1b[?1049h\x1b[?25l\x1b[?1000h\x1b[?1006h")
+        self.measure()
+        return self
+
+    def __exit__(self, *exc):
+        out("\x1b[?1006l\x1b[?1000l\x1b[0m\x1b[2J\x1b[?25h\x1b[?1049l")
+        termios.tcsetattr(self.fd, termios.TCSADRAIN, self.old)
+
+    @property
+    def area(self):
+        """Pixels available for pages: the whole window but the status line."""
+        return self.cols * self.cell[0], (self.rows - 1) * self.cell[1]
+
+    def measure(self):
+        self.cols, self.rows = os.get_terminal_size(sys.stdout.fileno())
+        out("\x1b[16t")  # WezTerm answers with the cell size in pixels
+        buf, end = "", time.monotonic() + 0.5
+        while time.monotonic() < end and select.select([self.fd], [], [], 0.05)[0]:
+            buf += os.read(self.fd, 256).decode(errors="ignore")
+            m = re.search(r"\x1b\[6;(\d+);(\d+)t", buf)
+            if m:
+                self.cell = (int(m.group(2)), int(m.group(1)))
+                break
+
+    def keys(self, timeout):
+        """Keys pressed since the last call, waiting up to timeout seconds."""
+        if not select.select([self.fd], [], [], timeout)[0]:
+            return []
+        data = os.read(self.fd, 4096).decode(errors="ignore")
+        keys = []
+        for tok in TOKEN.findall(data):
+            if tok.startswith("\x1b[<"):
+                button = int(tok[3:].split(";")[0])
+                wheel = {64: "UP", 65: "DOWN", 66: "LEFT", 67: "RIGHT", 68: "LEFT", 69: "RIGHT"}
+                if tok.endswith("M") and button in wheel:
+                    keys.append("WHEEL_" + wheel[button])
+            else:
+                keys.append(tok)
+        return keys
+
+    def wipe(self):
+        """Clear the screen, images included. ConPTY never saw the images, so a plain
+        clear would skip cells it thinks are blank: write invisible text first."""
+        blank = " " * self.cols
+        out("\x1b[0;38;5;1m" + "".join(f"\x1b[{r};1H{blank}" for r in range(1, self.rows + 1)))
+        time.sleep(FRAME)
+        out("\x1b[0m\x1b[2J")
+
+    def status(self, text):
+        out(f"\x1b[{self.rows};1H\x1b[0;2m{text[: self.cols].ljust(self.cols)}\x1b[0m")
+
+    def show(self, placements, status, wipe):
+        """Place images (row, col, png, w, h) and the status line."""
+        if wipe:
+            self.wipe()
+        self.status(status)
+        out("\x1b[?25h")  # ConPTY only forwards cursor moves while the cursor shows
+        for row, col, png, w, h in placements:
+            out(f"\x1b[{row};{col}H")
+            time.sleep(FRAME)
+            data = base64.b64encode(png).decode()
+            out(
+                f"\x1b]1337;File=inline=1;size={len(png)};width={w}px;height={h}px;"
+                f"preserveAspectRatio=1;doNotMoveCursor=1:{data}\x07"
+            )
+        out("\x1b[?25l")
+
+    def menu(self, heading, labels, sel, hint):
+        """A full-screen list; returns the chosen index, or None."""
+        self.wipe()
+        top = 0
+        while True:
+            if self.resized:
+                self.resized = False
+                self.measure()
+            n = max(self.rows - 4, 1)
+            top = min(max(top, sel - n + 1), sel)
+            frame = [f"\x1b[1;1H\x1b[2K \x1b[1m{heading[: self.cols - 2]}\x1b[0m\x1b[2;1H\x1b[2K"]
+            for i in range(n):
+                j = top + i
+                text = labels[j][: self.cols - 3] if j < len(labels) else ""
+                style = "\x1b[7m" if j == sel else ""
+                frame.append(f"\x1b[{i + 3};1H\x1b[2K  {style}{text}\x1b[0m")
+            out("".join(frame))
+            self.status(f" {hint}")
+            for key in self.keys(None):
+                if key in ("j", "\x1b[B", "WHEEL_DOWN"):
+                    sel = min(sel + 1, len(labels) - 1)
+                elif key in ("k", "\x1b[A", "WHEEL_UP"):
+                    sel = max(sel - 1, 0)
+                elif key in ("\x1b[6~", " "):
+                    sel = min(sel + n, len(labels) - 1)
+                elif key == "\x1b[5~":
+                    sel = max(sel - n, 0)
+                elif key in ("g", "\x1b[H", "\x1b[1~"):
+                    sel = 0
+                elif key in ("G", "\x1b[F", "\x1b[4~"):
+                    sel = len(labels) - 1
+                elif key in ("\r", "\n", "l", "\x1b[C"):
+                    return sel
+                elif key in ("q", "\x1b", "\x03", "h", "\x1b[D", "t"):
+                    return None
+
+
+class Reader:
+    def __init__(self, term, path, state, page=None):
+        self.t = term
+        self.path = path
+        self.state = state
+        self.doc = pymupdf.open(path)
+        self.count = self.doc.page_count
+        self.name = os.path.basename(path)
+        book = state["books"].get(path, {})
+        self.page = min(max(page or book.get("page", 1), 1), self.count)
+        self.zoom = book.get("zoom", 1.0)
+        self.spread = book.get("spread", False)
+        self.xoff = self.yoff = 0
+        self.rects = {}
+        self.cache = {}
+        self.dark = None
+        self.queue = []
+        self.layout = None
+        self.toc = [e for e in self.doc.get_toc(simple=True) if e[2] >= 1]
+        self.labelled = bool(self.doc.get_page_labels())
+        self.labels = {}
+
+    def label(self, p):
+        """The page number printed in the book (PDF page 500 may be the book's 478)."""
+        if p not in self.labels:
+            self.labels[p] = self.doc[p - 1].get_label() if self.labelled else ""
+        return self.labels[p] or str(p)
+
+    def chapter(self):
+        """Part and chapter of the current page, from the book's contents."""
+        top = sub = ""
+        for lvl, title, p in self.toc:
+            if p > self.page:
+                break
+            if lvl == 1:
+                top, sub = title, ""
+            elif lvl == 2:
+                sub = title
+        return " › ".join(t for t in (top, sub) if t)
+
+    @property
+    def theme(self):
+        return self.state["theme"]
+
+    def size(self, p):
+        if p not in self.rects:
+            self.rects[p] = self.doc[p - 1].rect
+        return self.rects[p]
+
+    def fit(self, p):
+        """Scale at which page p fits the window (or half of it, two pages up)."""
+        r = self.size(p)
+        w, h = self.t.area
+        if self.spread:
+            w //= 2
+        return min(w / r.width, h / r.height)
+
+    def width_zoom(self, p):
+        """The zoom at which page p fills the window's width."""
+        return max(self.t.area[0] / self.size(p).width / self.fit(p), 1.0)
+
+    def scale(self, p):
+        if self.spread:
+            return self.fit(p)
+        return self.fit(p) * self.zoom
+
+    def max_x(self, p):
+        return max(round(self.size(p).width * self.scale(p)) - self.t.area[0], 0)
+
+    def max_y(self, p):
+        return max(round(self.size(p).height * self.scale(p)) - self.t.area[1], 0)
+
+    def render(self, p, s, x, y, theme):
+        """PNG of the window-sized part of page p at scale s from pixel (x, y), cached."""
+        key = (p, round(s, 5), x, y, theme)
+        if key in self.cache:
+            self.cache[key] = self.cache.pop(key)
+            return self.cache[key]
+        page = self.doc[p - 1]
+        r = page.rect
+        w, h = self.t.area
+        clip = None
+        if r.height * s > h + 1 or r.width * s > w + 1:
+            x0, y0 = r.x0 + x / s, r.y0 + y / s
+            clip = pymupdf.Rect(x0, y0, min(x0 + w / s, r.x1), min(y0 + h / s, r.y1))
+        pix = page.get_pixmap(matrix=pymupdf.Matrix(s, s), clip=clip, alpha=False)
+        if theme == "dark":
+            if self.dark is None:
+                self.dark = dark_table()
+            pix = dark_page(pix, page, clip or r, s, self.dark)
+        elif THEMES[theme]:
+            pix.tint_with(*THEMES[theme])
+        self.cache[key] = (pix.tobytes("png"), pix.width, pix.height)
+        while len(self.cache) > 40:
+            self.cache.pop(next(iter(self.cache)))
+        return self.cache[key]
+
+    def views(self):
+        if self.spread:
+            pages = [self.page, self.page + 1] if self.page < self.count else [self.page]
+            return [(p, self.scale(p), 0, 0) for p in pages]
+        self.xoff = min(max(self.xoff, 0), self.max_x(self.page))
+        self.yoff = min(max(self.yoff, 0), self.max_y(self.page))
+        return [(self.page, self.scale(self.page), self.xoff, self.yoff)]
+
+    def status(self):
+        shown = "–".join(str(v[0]) for v in self.views())
+        if self.spread:
+            view = "two pages"
+        elif self.zoom > 1 and abs(self.zoom - self.width_zoom(self.page)) < 1e-3:
+            view = "fit width"
+        elif self.zoom > 1.001:
+            view = f"zoom {round(self.zoom * 100)}%"
+        else:
+            view = "fit page"
+        where = f"{shown} / {self.count} ({round(100 * self.page / self.count)}%)"
+        if self.labelled:
+            where = f"p. {'–'.join(self.label(v[0]) for v in self.views())}  ·  {where}"
+        parts = [self.name, where]
+        chapter = self.chapter()
+        if chapter:
+            parts.append(chapter[:70])
+        parts += [view, self.theme, "? keys"]
+        return " " + "  ·  ".join(parts)
+
+    def draw(self, wipe=False):
+        cw, ch = self.t.cell
+        h_area = self.t.area[1]
+        images = [self.render(p, s, x, y, self.theme) for p, s, x, y in self.views()]
+        col = max((self.t.cols - sum(-(-w // cw) for _, w, _ in images)) // 2, 0) + 1
+        placements = []
+        for png, w, h in images:
+            row = max((h_area - h) // 2 // ch, 0) + 1
+            placements.append((row, col, png, w, h))
+            col += -(-w // cw)
+        layout = [(r, c, w, h) for r, c, _, w, h in placements]
+        # turning to a page of the same size or scrolling just paints over the old image
+        self.t.show(placements, self.status(), wipe or layout != self.layout)
+        self.layout = layout
+        self.plan()
+
+    def plan(self):
+        """Pages to render while idle: the next scroll position, next and previous page."""
+        step = 2 if self.spread else 1
+        nxt, prev = self.page + step, self.page - step
+        want = []
+        if not self.spread and self.yoff < self.max_y(self.page):
+            y = min(self.yoff + self.t.area[1] // 5, self.max_y(self.page))
+            want.append((self.page, self.scale(self.page), self.xoff, y))
+        for p in (nxt, nxt + 1, prev, prev + 1) if self.spread else (nxt, prev):
+            if 1 <= p <= self.count:
+                x = 0 if self.spread else min(self.xoff, self.max_x(p))
+                want.append((p, self.scale(p), x, 0))
+        self.queue = [(p, s, x, y, self.theme) for p, s, x, y in want]
+
+    def turn(self, n, bottom=False):
+        page = min(max(self.page + n * (2 if self.spread else 1), 1), self.count)
+        if page != self.page:
+            self.page = page
+            self.yoff = 10**9 if bottom else 0
+
+    def scroll(self, dy):
+        if self.spread or self.max_y(self.page) == 0:
+            self.turn(1 if dy > 0 else -1)
+        elif dy > 0 and self.yoff >= self.max_y(self.page):
+            self.turn(1)
+        elif dy < 0 and self.yoff <= 0:
+            self.turn(-1, bottom=True)
+        else:
+            self.yoff = min(max(self.yoff + dy, 0), self.max_y(self.page))
+
+    def pan(self, dx):
+        """Move sideways on a page wider than the window."""
+        self.xoff = min(max(self.xoff + dx, 0), self.max_x(self.page))
+
+    def set_zoom(self, zoom):
+        """Zoom about the middle of the window, so what you're looking at stays put."""
+        self.spread = False
+        p = self.page
+        w, h = self.t.area
+        r, s = self.size(p), self.scale(p)
+        cx, cy = (self.xoff + w / 2) / (r.width * s), (self.yoff + h / 2) / (r.height * s)
+        self.zoom = min(max(zoom, 1.0), self.width_zoom(p) * MAX_ZOOM)
+        s = self.scale(p)
+        self.xoff = round(cx * r.width * s - w / 2)
+        self.yoff = round(cy * r.height * s - h / 2)
+
+    def go_to_prompt(self):
+        prompt = " Go to page, as printed in the book: " if self.labelled else f" Go to page (1–{self.count}): "
+        digits = ""
+        while True:
+            self.t.status(prompt + digits)
+            for key in self.t.keys(None):
+                if key.isdigit():
+                    digits += key
+                elif key == "\x7f":
+                    digits = digits[:-1]
+                elif key in ("\r", "\n"):
+                    if digits:
+                        found = self.doc.get_page_numbers(digits) if self.labelled else []
+                        self.page = found[0] + 1 if found else min(max(int(digits), 1), self.count)
+                        self.yoff = 0
+                    return
+                elif key in ("\x1b", "\x03"):
+                    return
+
+    def contents(self):
+        if not self.toc:
+            self.t.status(" This book has no table of contents.")
+            time.sleep(1.2)
+            return
+        here = 0
+        for i, (_, _, p) in enumerate(self.toc):
+            if p <= self.page:
+                here = i
+        width = max(self.t.cols - 12, 20)
+        labels = [
+            ("  " * (lvl - 1) + title)[: width - 6].ljust(width - 6) + self.label(p).rjust(6)
+            for lvl, title, p in self.toc
+        ]
+        choice = self.t.menu(f"Contents — {self.name}", labels, here,
+                             "↑/↓ choose  Enter go  Esc back")
+        if choice is not None:
+            self.page, self.yoff = self.toc[choice][2], 0
+
+    def help(self):
+        self.t.wipe()
+        lines = ["", "  Keys", ""] + ["  " + line for line in HELP] + ["", "  Press any key"]
+        out("".join(f"\x1b[{i + 1};1H{line}" for i, line in enumerate(lines)))
+        self.t.keys(None)
+
+    def save(self):
+        self.state["books"][self.path] = {
+            "page": self.page, "zoom": round(self.zoom, 3), "spread": self.spread,
+            "pages": self.count,
+        }
+        self.state["last"] = self.path
+        save_state(self.state)
+
+    def handle(self, key):
+        """Act on one key. Returns "quit", "full" (redraw from blank) or None."""
+        w, h = self.t.area
+        sideways = not self.spread and self.max_x(self.page) > 0
+        if key in ("q", "Q", "\x1b", "\x03"):
+            return "quit"
+        if key in ("l", "\x1b[C") and sideways:
+            self.pan(w // 5)
+        elif key in ("h", "\x1b[D") and sideways:
+            self.pan(-(w // 5))
+        elif key in ("l", "n", "\x1b[C"):
+            self.turn(1)
+        elif key in ("h", "p", "\x1b[D"):
+            self.turn(-1)
+        elif key in ("j", "\x1b[B"):
+            self.scroll(h // 5)
+        elif key in ("k", "\x1b[A"):
+            self.scroll(-(h // 5))
+        elif key in (" ", "\x1b[6~"):
+            self.scroll(h * 9 // 10)
+        elif key in ("\x7f", "\x1b[5~"):
+            self.scroll(-(h * 9 // 10))
+        elif key in ("+", "="):
+            self.set_zoom(self.zoom * ZOOM_STEP)
+        elif key == "-":
+            self.set_zoom(self.zoom / ZOOM_STEP)
+        elif key == "0":
+            self.set_zoom(1.0)
+        elif key == "w":
+            self.set_zoom(self.width_zoom(self.page))
+        elif key == "m":
+            names = list(THEMES)
+            self.state["theme"] = names[(names.index(self.theme) + 1) % len(names)]
+        elif key == "d":
+            self.spread = not self.spread
+            self.zoom, self.yoff = 1.0, 0
+        elif key in ("\x1b[H", "\x1b[1~"):
+            self.page, self.yoff = 1, 0
+        elif key in ("G", "\x1b[F", "\x1b[4~"):
+            self.page, self.yoff = self.count, 0
+        elif key == "g":
+            self.go_to_prompt()
+        elif key == "t":
+            self.contents()
+            return "full"
+        elif key == "?":
+            self.help()
+            return "full"
+        return None
+
+    def run(self):
+        out(f"\x1b]2;{self.name}\x07")
+        self.draw(wipe=True)
+        while True:
+            if self.t.resized:
+                self.t.resized = False
+                self.t.measure()
+                self.cache.clear()
+                self.draw(wipe=True)
+            keys = self.t.keys(0 if self.queue else 0.25)
+            if not keys:
+                if self.queue:
+                    self.render(*self.queue.pop(0))
+                continue
+            # act on every key that arrived, then draw once, so held keys never pile up
+            before = (self.page, self.xoff, self.yoff, self.zoom, self.spread, self.theme)
+            full = False
+            wheel = side = 0
+            for key in keys:
+                if key in ("WHEEL_UP", "WHEEL_DOWN"):
+                    wheel += 1 if key == "WHEEL_DOWN" else -1
+                    continue
+                if key in ("WHEEL_LEFT", "WHEEL_RIGHT"):
+                    side += 1 if key == "WHEEL_RIGHT" else -1
+                    continue
+                result = self.handle(key)
+                if result == "quit":
+                    self.save()
+                    return
+                full = full or result == "full"
+            if wheel:
+                if self.spread or self.max_y(self.page) == 0:
+                    self.turn(1 if wheel > 0 else -1)
+                else:
+                    self.scroll(wheel * self.t.area[1] // 8)
+            if side and not self.spread:
+                self.pan(side * self.t.area[0] // 10)
+            if full or before != (self.page, self.xoff, self.yoff, self.zoom, self.spread, self.theme):
+                self.draw(wipe=full)
+                self.save()
+
+
+def pick(term, folder, state):
+    """Choose a book from folder, read it, and come back to the list after q."""
+    files = sorted(f for f in os.listdir(folder) if f.lower().endswith(".pdf"))
+    if not files:
+        return f"pdfview: no PDFs in {folder}"
+    paths = [os.path.realpath(os.path.join(folder, f)) for f in files]
+    titles = {}
+    for path in paths:
+        try:
+            with pymupdf.open(path) as doc:
+                titles[path] = ((doc.metadata or {}).get("title") or "", doc.page_count)
+        except Exception:
+            titles[path] = ("(could not open)", 0)
+    sel = paths.index(state["last"]) if state.get("last") in paths else 0
+    name_w = max(len(f) for f in files) + 2
+    while True:
+        labels = []
+        for f, path in zip(files, paths):
+            title, count = titles[path]
+            page = state["books"].get(path, {}).get("page")
+            where = f"page {page} / {count}  ({round(100 * page / count)}%)" if page and count else "not started"
+            room = max(term.cols - name_w - 30, 10)
+            labels.append(f"{f.ljust(name_w)}{title[:room].ljust(room)}  {where}")
+        shown = folder.replace(os.path.expanduser("~"), "~", 1)
+        choice = term.menu(f"Books — {shown}", labels, sel, "↑/↓ choose  Enter read  q quit")
+        if choice is None:
+            return None
+        sel = choice
+        Reader(term, paths[choice], state).run()
+
+
+def main():
+    args = sys.argv[1:]
+    if args and args[0] in ("-h", "--help"):
+        print(__doc__.strip())
+        return
+    target = os.path.realpath(args[0] if args else ".")
+    state = load_state()
+    if os.path.isdir(target):
+        with Term() as term:
+            message = pick(term, target, state)
+        if message:
+            sys.exit(message)
+    elif os.path.isfile(target):
+        page = int(args[1]) if len(args) > 1 else None
+        with Term() as term:
+            Reader(term, target, state, page).run()
+    else:
+        sys.exit(f"pdfview: no such file or folder: {args[0]}")
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except Exception:
+        # the terminal is already restored; keep the error instead of the tab just closing
+        log = os.path.join(os.path.dirname(STATE), "error.log")
+        os.makedirs(os.path.dirname(log), exist_ok=True)
+        with open(log, "a") as f:
+            f.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')}  {' '.join(sys.argv)}\n{traceback.format_exc()}\n")
+        print(f"pdfview crashed; details in {log.replace(os.path.expanduser('~'), '~', 1)}", file=sys.stderr)
+        try:
+            input("Press Enter to close ")
+        except (EOFError, KeyboardInterrupt):
+            pass
+        sys.exit(1)

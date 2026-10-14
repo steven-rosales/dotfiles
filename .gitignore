@@ -1,0 +1,4 @@
+# Reader state and caches live outside this folder; never commit them
+state.json*
+*.backup-*
+__pycache__/
