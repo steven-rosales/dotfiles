@@ -14,7 +14,11 @@ Install WezTerm itself with `winget install wez.wezterm`.
 
 `install.sh` installs what's missing:
 - git, curl, unzip, gcc, ripgrep, poppler and Neovim 0.10+, using apt, pacman, dnf or brew;
-- uv, then the reader's Python with PyMuPDF and numpy.
+- uv, then the reader's Python with PyMuPDF and numpy;
+- latex2text (pylatexenc) and the LaTeX treesitter parser, for math in markdown (the parser needs npm);
+- on Windows, JetBrainsMono Nerd Font, set as Windows Terminal's font so file icons show.
+
+Mason installs the Rust and TypeScript language servers the first time nvim starts.
 
 It then links the configs into place, moving any old file aside rather than deleting it.
 It is safe to run again.
@@ -24,7 +28,7 @@ It is safe to run again.
 | Here | Linked to |
 | --- | --- |
 | `nvim/` | `~/.config/nvim` |
-| `bin/pdfview`, `bin/books` | `~/.local/bin/` |
+| `bin/pdfview`, `bin/books`, `bin/latex-unicode` | `~/.local/bin/` |
 | `wezterm/wezterm.lua` | `~/.config/wezterm/wezterm.lua`, or copied to `C:\Users\<you>\.wezterm.lua` on Windows |
 
 On Windows the WezTerm config is a copy. Edit it here, then run `./install.sh` again.

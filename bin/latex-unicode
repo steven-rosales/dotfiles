@@ -1,0 +1,30 @@
+#!/usr/bin/env python3
+"""LaTeX on stdin -> Unicode text on stdout, for render-markdown.nvim's math.
+
+latex2text does the symbols (\\alpha -> α), this adds what it leaves out: x^2 -> x², x_{i+1} -> xᵢ₊₁.
+A script with a character Unicode has no small version of (like ^q) stays as it was.
+"""
+import re
+import subprocess
+import sys
+
+SUP = dict(zip(
+    "0123456789+-=()abcdefghijklmnoprstuvwxyzABDEGHIJKLMNOPRTUVW",
+    "⁰¹²³⁴⁵⁶⁷⁸⁹⁺⁻⁼⁽⁾ᵃᵇᶜᵈᵉᶠᵍʰⁱʲᵏˡᵐⁿᵒᵖʳˢᵗᵘᵛʷˣʸᶻᴬᴮᴰᴱᴳᴴᴵᴶᴷᴸᴹᴺᴼᴾᴿᵀᵁⱽᵂ",
+))
+SUB = dict(zip("0123456789+-=()aehijklmnoprstuvx", "₀₁₂₃₄₅₆₇₈₉₊₋₌₍₎ₐₑₕᵢⱼₖₗₘₙₒₚᵣₛₜᵤᵥₓ"))
+
+
+def script(match):
+    table = SUP if match[1] == "^" else SUB
+    body = (match[3] if match[3] is not None else match[4]).replace(" ", "")
+    if body and all(c in table for c in body):
+        # {} ends a command before it, so \sum_i doesn't turn into the unknown command \sumᵢ
+        return "{}" + "".join(table[c] for c in body)
+    return match[0]
+
+
+source = re.sub(r"([\^_])(\{([^{}\\]*)\}|([A-Za-z0-9]))", script, sys.stdin.read())
+result = subprocess.run(["latex2text"], input=source, capture_output=True, text=True)
+sys.stdout.write(result.stdout)
+sys.exit(result.returncode)

@@ -113,10 +113,17 @@ if ! "$VENV/bin/python" -c "import pymupdf, numpy" >/dev/null 2>&1; then
   uv pip install --quiet --python "$VENV/bin/python" -r "$DOT/pdfview/requirements.txt"
 fi
 
+# latex2text, which turns $...$ math in markdown into Unicode (bin/latex-unicode wraps it)
+if ! have latex2text; then
+  say "installing latex2text"
+  uv tool install --quiet pylatexenc
+fi
+
 # 6. Link the configs and scripts into place
 link "$DOT/nvim" "$HOME/.config/nvim"
 link "$DOT/bin/pdfview" "$BIN/pdfview"
 link "$DOT/bin/books" "$BIN/books"
+link "$DOT/bin/latex-unicode" "$BIN/latex-unicode"
 
 # 7. WezTerm: on Windows (from WSL) copy the config to your Windows home; elsewhere link it
 if $is_wsl; then
@@ -135,6 +142,40 @@ if $is_wsl; then
     say "wrote $target"
   fi
   have wezterm.exe || note "WezTerm isn't installed on Windows: run  winget install wez.wezterm  in PowerShell"
+
+  # JetBrainsMono Nerd Font for Windows Terminal, so nvim's file icons show instead of question marks
+  fonts="$winhome/AppData/Local/Microsoft/Windows/Fonts"
+  if [ ! -f "$fonts/JetBrainsMonoNerdFont-Regular.ttf" ]; then
+    say "installing JetBrainsMono Nerd Font on Windows"
+    tmp="$(mktemp -d)"
+    curl -fsSL https://github.com/ryanoasis/nerd-fonts/releases/latest/download/JetBrainsMono.tar.xz |
+      tar -xJ -C "$tmp" JetBrainsMonoNerdFont-{Regular,Bold,Italic,BoldItalic}.ttf
+    mkdir -p "$fonts"
+    cp "$tmp"/*.ttf "$fonts/"
+    rm -rf "$tmp"
+    (cd /mnt/c && powershell.exe -NoProfile -Command '
+      $key = "HKCU:\Software\Microsoft\Windows NT\CurrentVersion\Fonts"
+      foreach ($style in "Regular","Bold","Italic","BoldItalic") {
+        $name = "JetBrainsMono Nerd Font $(if ($style -eq "BoldItalic") {"Bold Italic"} else {$style}) (TrueType)"
+        $file = "$env:LOCALAPPDATA\Microsoft\Windows\Fonts\JetBrainsMonoNerdFont-$style.ttf"
+        New-ItemProperty -Path $key -Name $name -Value $file -PropertyType String -Force | Out-Null
+      }') >/dev/null
+  fi
+  terminal="$(ls "$winhome"/AppData/Local/Packages/Microsoft.WindowsTerminal_*/LocalState/settings.json 2>/dev/null | head -1)"
+  if [ -n "$terminal" ] && ! grep -q "JetBrainsMono Nerd Font" "$terminal"; then
+    cp "$terminal" "$terminal.backup-$(date +%Y%m%d-%H%M%S)"
+    python3 - "$terminal" <<'EOF'
+import json, sys
+path = sys.argv[1]
+with open(path, encoding="utf-8") as f:
+    settings = json.load(f)
+defaults = settings.setdefault("profiles", {}).setdefault("defaults", {})
+defaults.setdefault("font", {})["face"] = "JetBrainsMono Nerd Font"
+with open(path, "w", encoding="utf-8") as f:
+    json.dump(settings, f, indent=4, ensure_ascii=False)
+EOF
+    say "set Windows Terminal's font to JetBrainsMono Nerd Font (close and reopen it)"
+  fi
 else
   link "$DOT/wezterm/wezterm.lua" "$HOME/.config/wezterm/wezterm.lua"
   have wezterm || note "WezTerm isn't installed: see https://wezterm.org/install/linux.html (Arch: pacman -S wezterm)"
@@ -143,6 +184,19 @@ fi
 # 8. Neovim plugins, at the versions in nvim/lazy-lock.json
 say "installing Neovim plugins"
 nvim --headless "+Lazy! restore" +qa >/dev/null 2>&1 || note "plugin install had trouble; open nvim and run :Lazy"
+
+# The LaTeX treesitter parser for markdown math has to be generated from its grammar, which
+# takes the tree-sitter CLI from npm. Mason installs the Rust and TS language servers when
+# nvim first starts; the TS one needs npm too.
+if have npm; then
+  if [ ! -f "$HOME/.local/share/nvim/lazy/nvim-treesitter/parser/latex.so" ]; then
+    have tree-sitter || npm install -g --silent tree-sitter-cli
+    say "building the LaTeX parser"
+    nvim --headless "+TSInstallSync latex" +qa >/dev/null 2>&1 || note "LaTeX parser build failed; in nvim run :TSInstall latex"
+  fi
+else
+  note "npm is missing (install Node, e.g. with nvm): markdown math and the TypeScript language server need it"
+fi
 
 # 9. Books
 books="${BOOKS:-$HOME/sandbox/books}"
