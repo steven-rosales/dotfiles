@@ -1,0 +1,878 @@
+#!/usr/bin/env -S sh -c 'exec "$HOME/.local/share/pdfview/venv/bin/python" "$0" "$@"'
+"""A library for your PDFs, in the terminal.
+
+  book                        the library: pick a book, browse its contents, search
+  book ddia                   open a book where you left off (any part of its name)
+  book ddia replication       open it at the best-matching chapter or section
+  book ddia -p 300            open it at a page (as printed in the book)
+  book ddia --toc             print its contents
+  book --list                 print the library with your progress
+
+Books come from ~/sandbox/books (or $BOOKS). Nicer titles and authors can be set in
+library.json in that folder. Pages are drawn by pdfview (same keys, same saved
+places); book adds the library, a folding contents tree, search across every
+book, and moving by section or chapter. Press ? anywhere for the keys.
+"""
+
+import importlib.machinery
+import importlib.util
+import json
+import os
+import re
+import sys
+import time
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+_loader = importlib.machinery.SourceFileLoader("pdfview", os.path.join(HERE, "pdfview"))
+pv = importlib.util.module_from_spec(importlib.util.spec_from_loader("pdfview", _loader))
+_loader.exec_module(pv)
+pymupdf = pv.pymupdf
+out = pv.out
+
+FOLDER = os.path.realpath(os.environ.get("BOOKS", os.path.expanduser("~/sandbox/books")))
+INDEX = os.path.join(pv.CACHE, "library-v1.json")
+
+
+# ── colours (the same as WezTerm and Neovim) ────────────────────────────────────
+
+def rgb(h, bg=False):
+    return f"\x1b[{48 if bg else 38};2;{(h >> 16) & 255};{(h >> 8) & 255};{h & 255}m"
+
+
+TEXT, SUB, DIM, FAINT = rgb(0xFFFFFF), rgb(0xD6D6D6), rgb(0xADADAD), rgb(0x5F5F5F)
+PEACH, YELLOW, GREEN, BLUE, MAUVE, TEAL = (rgb(c) for c in (0xFFC4A0, 0xFBE1AC, 0xB3F0AE, 0x9BC1FF, 0xD6B5FF, 0xA1EFE2))
+SEL = rgb(0x323232, bg=True)
+BOLD, ITAL, RESET = "\x1b[1m", "\x1b[3m", "\x1b[0m"
+
+
+def fit(parts, width, base=""):
+    """Render [(style, text), ...] to exactly `width` columns, cutting with … if needed."""
+    s, left = [], width
+    for style, text in parts:
+        if left <= 0:
+            break
+        if len(text) > left:
+            text = text[: max(left - 1, 0)] + "…"
+        s.append(f"{RESET}{base}{style}{text}")
+        left -= len(text)
+    return "".join(s) + f"{RESET}{base}" + " " * max(left, 0) + RESET
+
+
+def row(left, right, width, base=""):
+    """Left parts, and right parts pinned to the right edge."""
+    rw = sum(len(t) for _, t in right)
+    if rw >= width:
+        return fit(right, width, base)
+    return fit(left, width - rw, base) + fit(right, rw, base)
+
+
+def bar(frac, width, color=PEACH):
+    full = round(max(0.0, min(frac, 1.0)) * width)
+    return [(color, "━" * full), (FAINT, "─" * (width - full))]
+
+
+def ago(ts):
+    if not ts:
+        return ""
+    d = time.time() - ts
+    if d < 90:
+        return "just now"
+    if d < 3600:
+        return f"{int(d // 60)} min ago"
+    if d < 86400:
+        return f"{int(d // 3600)} h ago"
+    if d < 2 * 86400:
+        return "yesterday"
+    if d < 30 * 86400:
+        return f"{int(d // 86400)} days ago"
+    return time.strftime("%b %d", time.localtime(ts))
+
+
+# ── books and their contents ─────────────────────────────────────────────────────
+
+class Node:
+    __slots__ = ("lvl", "title", "page", "label", "end", "parent", "children", "depth", "i", "book")
+
+    def __init__(self, lvl, title, page, label, book):
+        self.lvl, self.title, self.page, self.label, self.book = lvl, title, page, label, book
+        self.parent, self.children, self.end, self.depth, self.i = None, [], page, 0, 0
+
+    def path(self):
+        n, chain = self, []
+        while n:
+            chain.append(n)
+            n = n.parent
+        return chain[::-1]
+
+
+class Book:
+    def __init__(self, path, info, meta):
+        self.path = path
+        self.file = os.path.basename(path)
+        self.short = os.path.splitext(self.file)[0]
+        self.title = meta.get("title") or info["title"] or self.short
+        self.author = meta.get("author") or info["author"]
+        self.count = info["count"]
+        self.labelled = info["labelled"]
+        self._doc, self._labels = None, {n[2]: n[3] for n in info["toc"] if n[3]}
+        self.nodes, self.roots, stack = [], [], []
+        for lvl, title, page, label in info["toc"]:
+            n = Node(lvl, title, page, label, self)
+            while stack and stack[-1].lvl >= lvl:
+                stack.pop()
+            if stack:
+                n.parent, n.depth = stack[-1], stack[-1].depth + 1
+                stack[-1].children.append(n)
+            else:
+                self.roots.append(n)
+            n.i = len(self.nodes)
+            self.nodes.append(n)
+            stack.append(n)
+        for i, n in enumerate(self.nodes):
+            nxt = next((m for m in self.nodes[i + 1:] if m.lvl <= n.lvl), None)
+            n.end = max(nxt.page - 1, n.page) if nxt else self.count
+        # books split into "Part I, Part II…" keep their chapters one level down
+        parts = sum(1 for n in self.roots if re.match(r"part\b", n.title, re.I))
+        self.chapter_lvl = 2 if parts >= 2 else 1
+        self.chapters = [n for n in self.nodes if n.depth < self.chapter_lvl]
+        self.label_w = min(max([len(n.label or str(n.page)) for n in self.nodes] + [4]), 12)
+        # where an unread book starts: its first numbered chapter, past the cover and front matter
+        first = re.compile(r"(chapter\s+)?0?1\b|part\s+(1|i|one)\b|introduction$", re.I)
+        self.start = next((n for n in self.nodes if first.match(n.title)), self.chapters[0] if self.chapters else None)
+        self.keys = {self.short.lower(), *re.findall(r"[a-z0-9]+", self.title.lower())}
+
+    def label(self, page):
+        """The page number printed in the book."""
+        if not self.labelled:
+            return str(page)
+        if page not in self._labels:
+            if self._doc is None:
+                self._doc = pymupdf.open(self.path)
+            self._labels[page] = self._doc[page - 1].get_label() or str(page)
+        return self._labels[page]
+
+    def here(self, page, among=None):
+        """The deepest section (or chapter, with among=self.chapters) holding the page."""
+        found = None
+        for n in among or self.nodes:
+            if n.page > page:
+                break
+            if n.page <= page <= n.end:
+                found = n
+        return found
+
+
+def scan(path):
+    """What book needs from a PDF: title, author, pages and contents (with printed page numbers)."""
+    with pymupdf.open(path) as doc:
+        meta = doc.metadata or {}
+        labelled = bool(doc.get_page_labels())
+        toc = []
+        for lvl, title, page in doc.get_toc(simple=True):
+            if 1 <= page <= doc.page_count:
+                label = doc[page - 1].get_label() if labelled else ""
+                toc.append([lvl, " ".join(title.split()), page, label])
+        author = re.sub(r"\s*;\s*", " & ", (meta.get("author") or "").strip(" ;"))
+        return {"title": (meta.get("title") or "").strip(), "author": author,
+                "count": doc.page_count, "labelled": labelled, "toc": toc}
+
+
+def load_library(folder=FOLDER):
+    files = sorted(f for f in os.listdir(folder) if f.lower().endswith(".pdf")) if os.path.isdir(folder) else []
+    try:
+        with open(os.path.join(folder, "library.json")) as f:
+            catalog = json.load(f)
+    except (OSError, ValueError):
+        catalog = {}
+    try:
+        with open(INDEX) as f:
+            index = json.load(f)
+    except (OSError, ValueError):
+        index = {}
+    books, changed = [], False
+    for name in files:
+        path = os.path.realpath(os.path.join(folder, name))
+        st = os.stat(path)
+        sig = f"{st.st_size}:{int(st.st_mtime)}"
+        entry = index.get(path)
+        if not entry or entry.get("sig") != sig:
+            try:
+                entry = {"sig": sig, "info": scan(path)}
+            except Exception:
+                continue
+            index[path], changed = entry, True
+        books.append(Book(path, entry["info"], catalog.get(name, {})))
+    if changed:
+        os.makedirs(pv.CACHE, exist_ok=True)
+        pv.write_json(INDEX, index)
+    return books
+
+
+def match_book(books, word):
+    w = word.lower()
+    for test in (lambda b: b.short.lower() == w, lambda b: b.short.lower().startswith(w),
+                 lambda b: w in b.keys, lambda b: w in b.title.lower() or w in b.short.lower()):
+        hits = [b for b in books if test(b)]
+        if hits:
+            return hits[0]
+    return None
+
+
+def search(books, query, limit=500):
+    """Sections whose titles hold every word of the query. A first word naming a book
+    ("ddia leader") keeps the search to that book."""
+    words = query.lower().split()
+    if not words:
+        return []
+    if len(books) > 1 and len(words) > 1:
+        b = next((b for b in books if b.short.lower() == words[0]), None)
+        if b:
+            books, words = [b], words[1:]
+    hits = []
+    for bi, b in enumerate(books):
+        for n in b.nodes:
+            t = n.title.lower()
+            score = 0
+            for w in words:
+                k = t.find(w)
+                if k < 0:
+                    break
+                score += 0 if k == 0 else 1 if not t[k - 1].isalnum() else 3
+            else:
+                hits.append((score + 0.5 * n.depth, bi, n.i, n))
+    hits.sort(key=lambda h: h[:3])
+    return [h[3] for h in hits[:limit]]
+
+
+def highlight(title, words, style, hl):
+    """Title as parts, with the query's words picked out."""
+    spans = []
+    low = title.lower()
+    for w in words:
+        k = low.find(w)
+        if k >= 0:
+            spans.append((k, k + len(w)))
+    spans.sort()
+    parts, at = [], 0
+    for a, b in spans:
+        if a < at:
+            continue
+        parts += [(style, title[at:a]), (hl, title[a:b])]
+        at = b
+    return parts + [(style, title[at:])]
+
+
+# ── screens ──────────────────────────────────────────────────────────────────────
+
+class Screen:
+    """A full-screen text view. Subclasses fill lines() and key(); loop() returns an action."""
+
+    hint = ""
+
+    def __init__(self, app):
+        self.app, self.t = app, app.t
+
+    @property
+    def state(self):
+        return self.app.state
+
+    def page_of(self, book):
+        return self.state["books"].get(book.path, {}).get("page")
+
+    def draw(self):
+        cols, rows = self.t.cols, self.t.rows
+        lines = self.lines(cols, rows - 1)
+        frame = [f"\x1b[{i + 1};1H{RESET}\x1b[2K{line}" for i, line in enumerate(lines[: rows - 1])]
+        frame += [f"\x1b[{i + 1};1H{RESET}\x1b[2K" for i in range(len(lines), rows - 1)]
+        frame.append(f"\x1b[{rows};1H{RESET}\x1b[2K" + fit([(DIM, " " + self.hint)], cols))
+        out("".join(frame))
+
+    def loop(self):
+        self.t.wipe()
+        dirty = True
+        while True:
+            if self.t.resized:
+                self.t.resized = False
+                self.t.measure()
+                self.t.wipe()
+                dirty = True
+            if dirty:
+                self.draw()
+                dirty = False
+            keys = self.t.keys(0.3)
+            for key in keys:
+                if key == "?" and not getattr(self, "typing", False):
+                    self.app.help()
+                    self.t.wipe()
+                    dirty = True
+                    continue
+                result = self.key(key)
+                if result is not None:
+                    return result
+                dirty = True
+
+    @staticmethod
+    def move(key, sel, total, page):
+        """Common list movement; returns the new selection or None if the key isn't movement."""
+        if key in ("j", "\x1b[B", "WHEEL_DOWN", "\x0e"):
+            return min(sel + 1, total - 1)
+        if key in ("k", "\x1b[A", "WHEEL_UP", "\x10"):
+            return max(sel - 1, 0)
+        if key in ("\x1b[6~", "\x04"):
+            return min(sel + page, total - 1)
+        if key in ("\x1b[5~", "\x15"):
+            return max(sel - page, 0)
+        if key in ("g", "\x1b[H", "\x1b[1~"):
+            return 0
+        if key in ("G", "\x1b[F", "\x1b[4~"):
+            return total - 1
+        return None
+
+
+def window(sel, total, height):
+    """First visible index of a scrolled list that keeps sel in view, centred when it can."""
+    if total <= height:
+        return 0
+    return min(max(sel - height // 2, 0), total - height)
+
+
+class Library(Screen):
+    hint = "↑↓ choose   Enter read   → contents   / search every book   ? keys   q quit"
+
+    def __init__(self, app):
+        super().__init__(app)
+        self.order()
+        last = self.state.get("last")
+        self.sel = next((i for i, b in enumerate(self.books) if b.path == last), 0)
+
+    def order(self):
+        """Recently read first, then started books, then the rest by name."""
+        info = self.state["books"]
+        self.books = sorted(self.app.books, key=lambda b: (
+            -(info.get(b.path, {}).get("read_at") or 0), 0 if b.path in info else 1, b.short.lower()))
+
+    def lines(self, cols, height):
+        books = self.books
+        started = sum(1 for b in books if self.page_of(b))
+        shown = FOLDER.replace(os.path.expanduser("~"), "~", 1)
+        L = [row([(BOLD + PEACH, "  ❖ LIBRARY"), (DIM, f"   {shown}")],
+                 [(DIM, f"{len(books)} books · {started} in progress  ")], cols), ""]
+        side = cols >= 110
+        lw = min(max(cols * 11 // 20, 60), 96) if side else cols
+        body = []
+        for i, b in enumerate(books):
+            on = i == self.sel
+            base = SEL if on else ""
+            mark = (PEACH, " ▌ ") if on else ("", "   ")
+            body.append(row([mark, (BOLD + (TEXT if on else SUB), b.title)], [(DIM, f"{b.short}  ")], lw, base))
+            body.append(fit([("", "   "), (ITAL + DIM, b.author or " ")], lw, base))
+            page = self.page_of(b)
+            if page:
+                info = self.state["books"][b.path]
+                ch = b.here(page, b.chapters)
+                when = ago(info.get("read_at"))
+                parts = [("", "   ")] + bar(page / b.count, 16) + [
+                    (PEACH, f" {round(100 * page / b.count):>3}%"), (DIM, f"  p. {b.label(page)}")]
+                if ch:
+                    parts += [(FAINT, "  ·  "), (SUB, ch.title)]
+                body.append(row(parts, [(DIM, f"{when}  ")] if when else [], lw, base))
+            else:
+                body.append(fit([("", "   "), (FAINT, "─" * 16), (DIM, f"  not started · {b.count} pages")], lw, base))
+            body.append("")
+        per = 4
+        visible = max((height - 2) // per, 1)
+        top = window(self.sel, len(books), visible)
+        body = body[top * per:(top + visible) * per]
+        if not side:
+            return L + body
+        right = self.preview(books[self.sel], cols - lw - 3, height - 2)
+        for k in range(max(len(body), len(right))):
+            left = body[k] if k < len(body) and body[k] else " " * lw
+            L.append(left + f"{FAINT} │ {RESET}" + (right[k] if k < len(right) else ""))
+        return L
+
+    def preview(self, b, width, height):
+        """The selected book's chapters, ticked off up to where you are."""
+        page = self.page_of(b) or 0
+        here = b.here(page, b.chapters) if page else None
+        out_ = [fit([(BOLD + YELLOW, "CONTENTS"), (DIM, f"  {len(b.chapters)} entries · {b.count} pages")], width), ""]
+        if not b.chapters:
+            return out_ + [fit([(DIM, "This book has no table of contents.")], width)]
+        rows_ = []
+        for n in b.chapters:
+            part = n.depth < b.chapter_lvl - 1
+            if n is here:
+                glyph, style = (PEACH, "● "), BOLD + PEACH
+            elif page and n.page <= page <= n.end:  # the part you're in
+                glyph, style = (PEACH, "○ "), BOLD + PEACH
+            elif page and n.end < page:
+                glyph, style = (GREEN, "✓ "), DIM
+            else:
+                glyph, style = (FAINT, "· "), SUB
+            if part and style != BOLD + PEACH:
+                style = BOLD + (DIM if glyph[1] == "✓ " else MAUVE)
+            indent = "" if part or b.chapter_lvl == 1 else "  "
+            rows_.append(row([("", indent), glyph, (style, n.title)], [(DIM, f" {n.label or n.page}")], width))
+        h = height - 2
+        top = window(b.chapters.index(here) if here else 0, len(rows_), h)
+        return out_ + rows_[top:top + h]
+
+    def key(self, key):
+        n = self.move(key, self.sel, len(self.books), 4)
+        if n is not None:
+            self.sel = n
+            return None
+        b = self.books[self.sel]
+        if key in ("\r", "\n"):
+            return ("read", b, None)
+        if key in ("l", "\x1b[C", "t", "c", "\t"):
+            return ("contents", b)
+        if key == "/":
+            return ("search", None)
+        if key in ("q", "Q", "\x1b", "\x03"):
+            return ("quit",)
+        return None
+
+
+class Contents(Screen):
+    """A folding tree of one book's contents."""
+
+    hint = ("↑↓ move  → open/expand  ← fold/up  Enter read here  Space fold  "
+            "e/E expand/fold all  . where I am  [ ] other books  / search  Esc back")
+
+    def __init__(self, app, book, focus_page=None):
+        super().__init__(app)
+        self.book = book
+        self.page = focus_page or self.page_of(book)
+        self.open = set()
+        self.reset()
+
+    def reset(self):
+        b = self.book
+        here = b.here(self.page) if self.page else None
+        self.here = here
+        self.open = {n.i for n in here.path()[:-1]} if here else set()
+        self.cur = here or b.start
+
+    def visible(self):
+        vis, stack = [], list(reversed(self.book.roots))
+        while stack:
+            n = stack.pop()
+            vis.append(n)
+            if n.i in self.open:
+                stack.extend(reversed(n.children))
+        return vis
+
+    def lines(self, cols, height):
+        b = self.book
+        page = self.page_of(b)
+        L = [row([(BOLD + PEACH, "  ❖ "), (BOLD + TEXT, b.title), (ITAL + DIM, f"   {b.author}")],
+                 ([(DIM, f"p. {b.label(page)} of {b.count}  ")] + bar(page / b.count, 14) +
+                  [(PEACH, f" {round(100 * page / b.count)}%  ")]) if page else [(DIM, f"not started · {b.count} pages  ")],
+                 cols)]
+        crumbs = self.cur.path() if self.cur else []
+        trail = []
+        for k, n in enumerate(crumbs):
+            if k:
+                trail.append((FAINT, "  ›  "))
+            trail.append((SUB if k < len(crumbs) - 1 else YELLOW, n.title))
+        L += [fit([("", "    ")] + trail, cols), ""]
+        if not b.nodes:
+            return L + [fit([(DIM, "    This book has no table of contents. Enter reads it from the start.")], cols)]
+        vis = self.visible()
+        sel = vis.index(self.cur) if self.cur in vis else 0
+        h = height - len(L)
+        top = window(sel, len(vis), h)
+        on_path = {n.i for n in self.here.path()} if self.here else set()
+        for n in vis[top:top + h]:
+            on = n is self.cur
+            base = SEL if on else ""
+            if n.children:
+                fold = "▾ " if n.i in self.open else "▸ "
+            else:
+                fold = "  "
+            if self.here is n:
+                mark, style = (PEACH, "●"), BOLD + PEACH
+            elif n.i in on_path:
+                mark, style = (PEACH, "│"), PEACH
+            elif page and n.end < page:
+                mark, style = (GREEN, "✓"), DIM
+            else:
+                mark, style = ("", " "), TEXT if n.depth == 0 else SUB
+            if n.depth == 0 and style in (TEXT, DIM):
+                style = BOLD + style
+            pages = n.end - n.page + 1
+            right = [(FAINT, f"{pages} pp  " if n.children else ""), (DIM, f"{n.label or n.page:>{b.label_w}}  ")]
+            left = [(PEACH if on else "", " ▌" if on else "  "), mark, ("", "  " + "    " * n.depth),
+                    (DIM, fold), (style, n.title)]
+            if self.here is n:
+                left.append((DIM + ITAL, "   ← you are here"))
+            L.append(row(left, right, min(cols, 120), base))
+        return L
+
+    def key(self, key):
+        b, vis = self.book, self.visible()
+        if not b.nodes:
+            if key in ("\r", "\n"):
+                return ("read", b, None)
+            if key in ("q", "\x1b", "h", "\x1b[D", "\x03"):
+                return ("back",)
+            return None
+        sel = vis.index(self.cur) if self.cur in vis else 0
+        n = self.move(key, sel, len(vis), max(self.t.rows - 6, 1))
+        if n is not None:
+            self.cur = vis[n]
+            return None
+        cur = self.cur
+        if key in ("l", "\x1b[C"):
+            if cur.children and cur.i not in self.open:
+                self.open.add(cur.i)
+            elif cur.children:
+                self.cur = cur.children[0]
+        elif key in ("h", "\x1b[D"):
+            if cur.i in self.open:
+                self.open.discard(cur.i)
+            elif cur.parent:
+                self.cur = cur.parent
+            else:
+                return ("back",)
+        elif key == " ":
+            if cur.children:
+                self.open ^= {cur.i}
+        elif key == "e":
+            self.open = {n.i for n in b.nodes if n.children}
+        elif key == "E":
+            self.open = set()
+            self.cur = cur.path()[0]
+        elif key == ".":
+            self.reset()
+        elif key in ("\r", "\n"):
+            return ("read", b, cur.page)
+        elif key in ("[", "]", "\t", "\x1b[Z"):
+            step = 1 if key in ("]", "\t") else -1
+            books = self.app.books
+            return ("contents", books[(books.index(b) + step) % len(books)])
+        elif key == "/":
+            return ("search", b)
+        elif key in ("q", "\x1b", "\x03"):
+            return ("back",)
+        return None
+
+
+class Search(Screen):
+    typing = True
+
+    def __init__(self, app, book=None):
+        super().__init__(app)
+        self.book = book
+        self.query, self.sel, self.results = "", 0, []
+        scope = f"in {book.short}" if book else "across the library"
+        self.hint = f"type to search sections {scope}   ↑↓ choose   Enter read   Tab show in contents   Esc back"
+
+    def lines(self, cols, height):
+        books = [self.book] if self.book else self.app.books
+        total = sum(len(b.nodes) for b in books)
+        where = self.book.title if self.book else f"{len(books)} books"
+        L = [row([(BOLD + PEACH, "  ❖ SEARCH"), (DIM, f"   {where}")], [(DIM, f"{total} sections  ")], cols), "",
+             fit([(PEACH, "  / "), (BOLD + TEXT, self.query), (PEACH, "▏")], cols), ""]
+        words = self.query.lower().split()
+        if not words:
+            tip = "  e.g. “replication”, “b-tree”, “virtual memory”" + ("" if self.book else ", or “ddia leader” for one book")
+            return L + [fit([(DIM, tip)], cols)]
+        if not self.results:
+            return L + [fit([(DIM, "  nothing matches")], cols)]
+        L.append(fit([(DIM, f"  {len(self.results)} match{'es' if len(self.results) != 1 else ''}")], cols))
+        h = height - len(L)
+        top = window(self.sel, len(self.results), h)
+        for k, n in enumerate(self.results[top:top + h], top):
+            on = k == self.sel
+            base = SEL if on else ""
+            trail = [(FAINT, t.title + "  ›  ") for t in n.path()[:-1][-2:]]
+            left = [(PEACH if on else "", " ▌ " if on else "   ")]
+            if not self.book:
+                left.append((BLUE, f"{n.book.short:<6} "))
+            left += trail + highlight(n.title, words, TEXT if on else SUB, BOLD + YELLOW)
+            L.append(row(left, [(DIM, f"p. {n.label or n.page}  ")], min(cols, 130), base))
+        return L
+
+    def key(self, key):
+        if key in ("\x1b", "\x03"):
+            return ("back",)
+        if key in ("\r", "\n"):
+            return ("read", self.results[self.sel].book, self.results[self.sel].page) if self.results else None
+        if key == "\t" and self.results:
+            n = self.results[self.sel]
+            return ("contents", n.book, n.page)
+        n = self.move(key, self.sel, max(len(self.results), 1), max(self.t.rows - 8, 1)) \
+            if key.startswith("\x1b") or key in ("\x0e", "\x10", "WHEEL_UP", "WHEEL_DOWN") else None
+        if n is not None:
+            self.sel = n
+            return None
+        if key in ("\x7f", "\x08"):
+            self.query = self.query[:-1]
+        elif key == "\x17":  # ctrl-w drops the last word
+            words = self.query.split()
+            self.query = " ".join(words[:-1]) + (" " if len(words) > 1 else "")
+        elif len(key) == 1 and key.isprintable():
+            self.query += key
+        else:
+            return None
+        self.results = search([self.book] if self.book else self.app.books, self.query)
+        self.sel = 0
+        return None
+
+
+# ── reading ──────────────────────────────────────────────────────────────────────
+
+pv.HELP += [
+    "",
+    "t                contents tree        /                search this book",
+    "] [              next / previous section    } {   next / previous chapter",
+    "b q              back to the library",
+]
+
+HELP = [
+    "Library          ↑↓ choose   Enter read where you left off   → contents   / search every book",
+    "Contents         ↑↓ move   → expand, then step in   ← fold, then step out   Space fold",
+    "                 Enter read from here   e expand all   E fold all   . back to where you are",
+    "                 [ ] or Tab  previous / next book   / search this book",
+    "Search           type words (all must match)   ↑↓ choose   Enter read   Tab show in contents",
+    "                 first word a book's name (“ddia leader”) keeps it to that book",
+    "Reading          the pdfview keys (? while reading), plus:",
+    "                 t contents   / search   ] [ next / previous section   } { next / previous chapter",
+    "                 q or b back to the library",
+]
+
+
+class BookReader(pv.Reader):
+    def __init__(self, app, book, page=None):
+        super().__init__(app.t, book.path, app.state, page)
+        self.app, self.book, self.next = app, book, None
+
+    def save(self):
+        super().save()
+        self.state["books"][self.path]["read_at"] = int(time.time())
+        pv.save_state(self.state)
+
+    def jump(self, nodes, step):
+        if step > 0:
+            target = next((n.page for n in nodes if n.page > self.page), None)
+        else:
+            target = max((n.page for n in nodes if n.page < self.page), default=None)
+        if target is not None:
+            self.page, self.yoff = target, 0
+
+    def visit(self, screen):
+        """Browse text screens over the page; returns True if the reader should close."""
+        action = self.app.browse(screen)
+        if action[0] == "back":
+            return False
+        if action[0] == "read" and action[1] is self.book:
+            if action[2]:
+                self.page, self.yoff = action[2], 0
+            return False
+        self.next = None if action[0] == "library" else action
+        return True
+
+    def handle(self, key):
+        b = self.book
+        if key == "t":
+            return "quit" if self.visit(Contents(self.app, b, self.page)) else "full"
+        if key == "/":
+            return "quit" if self.visit(Search(self.app, b)) else "full"
+        if key in ("]", "["):
+            self.jump(b.nodes, 1 if key == "]" else -1)
+            return None
+        if key in ("}", "{"):
+            self.jump(b.chapters, 1 if key == "}" else -1)
+            return None
+        if key in ("b", "B"):
+            return "quit"
+        return super().handle(key)
+
+
+class App:
+    def __init__(self, term, books):
+        self.t, self.books = term, books
+        self.state = pv.load_state()
+
+    def help(self):
+        self.t.wipe()
+        lines = ["", f"  {BOLD}{PEACH}❖ book{RESET} — keys", ""] + ["  " + l for l in HELP] + ["", f"  {DIM}Press any key{RESET}"]
+        out("".join(f"\x1b[{i + 1};1H{l}" for i, l in enumerate(lines)))
+        self.t.keys(None)
+
+    def browse(self, screen):
+        """Run text screens until one asks to read, quit, or backs out of the first.
+        Esc returns to the screen you came from as you left it (selection, query)."""
+        stack = []
+        while True:
+            action = screen.loop()
+            kind = action[0]
+            if kind == "back":
+                if not stack:
+                    return action
+                screen = stack.pop()
+            elif kind == "contents":
+                if not isinstance(screen, Contents):  # [ ] between books replaces, not stacks
+                    stack.append(screen)
+                screen = Contents(self, action[1], action[2] if len(action) > 2 else None)
+            elif kind == "search":
+                stack.append(screen)
+                screen = Search(self, action[1])
+            else:
+                return action
+
+    def run(self, action):
+        while action[0] != "quit":
+            if action[0] == "read":
+                r = BookReader(self, action[1], action[2])
+                r.run()
+                action = r.next or ("library",)
+            else:
+                action = self.browse(Library(self))
+                if action[0] == "back":
+                    action = ("library",)
+
+
+class Term(pv.Term):
+    """pdfview's terminal, but a key that may open another screen ends its batch, so
+    keys typed fast after it ("/bfs") reach the screen it opened, not the one it left."""
+
+    MOVES = {"j", "k", "h", "l", "n", "p", " ", "+", "=", "-", "\x7f", "WHEEL_UP", "WHEEL_DOWN",
+             "WHEEL_LEFT", "WHEEL_RIGHT", "\x1b[A", "\x1b[B", "\x1b[5~", "\x1b[6~", "\x1b[D"}
+
+    def __init__(self):
+        super().__init__()
+        self.pending = []
+
+    def keys(self, timeout):
+        keys = self.pending or super().keys(timeout)
+        for k, key in enumerate(keys):
+            if key not in self.MOVES:
+                self.pending = keys[k + 1:]
+                return keys[: k + 1]
+        self.pending = []
+        return keys
+
+
+# ── command line ─────────────────────────────────────────────────────────────────
+
+def print_list(books, state):
+    for b in books:
+        page = state["books"].get(b.path, {}).get("page")
+        if page:
+            ch = b.here(page, b.chapters)
+            where = f"{round(100 * page / b.count):>3}%  p. {b.label(page)}" + (f"  {ch.title}" if ch else "")
+        else:
+            where = "  -   not started"
+        print(f"{b.short:<7} {b.title[:48]:<48}  {where}")
+
+
+def print_toc(b):
+    print(f"{b.title} — {b.author}  ({b.count} pages)")
+    for n in b.nodes:
+        print(f"{'  ' * n.depth}{n.title}".ljust(78)[:78] + f" {n.label or n.page:>6}")
+
+
+def diagnose():
+    """Report what the terminal says about itself, draw a test image, echo keys."""
+    import numpy as np
+    with Term() as t:
+        replies = {}
+        for name, q, pat in (("cell (16t)", "\x1b[16t", r"\x1b\[6;(\d+);(\d+)t"),
+                             ("text area (14t)", "\x1b[14t", r"\x1b\[4;(\d+);(\d+)t"),
+                             ("device attributes", "\x1b[c", r"\x1b\[\?([\d;]+)c")):
+            m = t.ask(q, pat)
+            replies[name] = m.group(0).replace("\x1b", "ESC") if m else "no answer"
+        # 1-pixel stripes: vertical on the left, horizontal on the right, 200x60 pixels,
+        # which on a 10x20 grid is exactly 20 cells wide and 3 rows tall
+        img = np.zeros((60, 200, 3), np.uint8)
+        img[:, 0:100:2] = 255
+        img[0:60:2, 100:200] = 255
+        img[:, 0] = img[:, 199] = (255, 80, 80)
+        pix = pymupdf.Pixmap(pymupdf.csRGB, 200, 60, img.tobytes(), 0)
+        data, _ = pv.sixel(pix)
+        lines = [f"{BOLD}book --diagnose{RESET}   (screenshot this screen for Claude)", "",
+                 f"graphics mode: {pv.GRAPHICS}   size: {t.cols} cols x {t.rows} rows   TERM={os.environ.get('TERM')}"]
+        lines += [f"{k}: {v}" for k, v in replies.items()]
+        lines += ["", "test image (should be exactly as wide as the ruler, 3 rows tall):", "", "", "", "",
+                  "|" + "-" * 18 + "|   <- ruler: 20 cells", "",
+                  "Now press + and - (and w, =, any others) a few times; each key is listed below. q quits.", ""]
+        out("\x1b[2J" + "".join(f"\x1b[{i + 1};1H{l}" for i, l in enumerate(lines)))
+        out(f"\x1b[{len(lines) - 6};1H\x1b[?25h")
+        time.sleep(0.05)
+        out(data.decode("latin1") + "\x1b[?25l")
+        seen, row0 = [], len(lines) + 1
+        while True:
+            for key in pv.Term.keys(t, None):
+                seen.append(repr(key))
+                out(f"\x1b[{row0};1H\x1b[2K" + "  ".join(seen[-12:]))
+                if key == "q":
+                    with open(os.path.join(os.path.dirname(pv.STATE), "diagnose.txt"), "w") as f:
+                        f.write(json.dumps({"mode": pv.GRAPHICS, "cols": t.cols, "rows": t.rows,
+                                            "replies": replies, "keys": seen}, indent=1))
+                    return
+
+
+def main():
+    args = sys.argv[1:]
+    if args and args[0] == "--diagnose":
+        diagnose()
+        return
+    if args and args[0] in ("-h", "--help", "help"):
+        print(__doc__.strip())
+        return
+    books = load_library()
+    if not books:
+        sys.exit(f"book: no PDFs in {FOLDER}")
+    if args and args[0] in ("-l", "--list", "list", "ls"):
+        print_list(books, pv.load_state())
+        return
+    action = ("library",)
+    if args:
+        b = match_book(books, args[0])
+        if not b:
+            sys.exit(f"book: no book matches “{args[0]}”. Try: " + ", ".join(b.short.lower() for b in books))
+        rest = args[1:]
+        if "--toc" in rest:
+            print_toc(b)
+            return
+        page = None
+        if "-p" in rest:
+            k = rest.index("-p")
+            if k + 1 >= len(rest):
+                sys.exit("book: -p needs a page number")
+            want = rest[k + 1]
+            with pymupdf.open(b.path) as doc:
+                found = doc.get_page_numbers(want) if b.labelled else []
+            page = found[0] + 1 if found else min(max(int(want), 1), b.count) if want.isdigit() else None
+            rest = rest[:k] + rest[k + 2:]
+        if rest:
+            query = " ".join(rest)
+            # "book ddia 6" → chapter 6
+            if re.fullmatch(r"\d+(\.\d+)*", query):
+                pat = re.compile(rf"^(chapter\s+)?0*{re.escape(query)}\b[.:]?(\s|$)", re.I)
+                hits = [n for n in b.nodes if pat.match(n.title)]
+            else:
+                hits = search([b], query)
+            if not hits:
+                sys.exit(f"book: nothing in {b.short} matches “{query}”")
+            page = hits[0].page
+        action = ("read", b, page)
+    with Term() as term:
+        App(term, books).run(action)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (KeyboardInterrupt, BrokenPipeError):
+        os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+    except Exception:
+        log = os.path.join(os.path.dirname(pv.STATE), "error.log")
+        os.makedirs(os.path.dirname(log), exist_ok=True)
+        with open(log, "a") as f:
+            f.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')}  book {' '.join(sys.argv[1:])}\n{pv.traceback.format_exc()}\n")
+        print(f"book crashed; details in {log.replace(os.path.expanduser('~'), '~', 1)}", file=sys.stderr)
+        sys.exit(1)

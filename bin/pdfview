@@ -1,12 +1,13 @@
 #!/usr/bin/env -S sh -c 'exec "$HOME/.local/share/pdfview/venv/bin/python" "$0" "$@"'
-"""Read PDFs in WezTerm as real pages.
+"""Read PDFs in the terminal as real pages (WezTerm or Windows Terminal).
 
   pdfview book.pdf [page]   open a book (it reopens where you stopped)
   pdfview [folder]          pick a book from a folder (default: this folder)
 
 Press ? while reading to see the keys. Pages are drawn by PyMuPDF (installed in
 ~/.local/share/pdfview/venv) at the window's exact pixel size and shown with the
-iTerm2 image protocol. Position, zoom and colours are kept in ~/.local/state/pdfview.
+iTerm2 image protocol in WezTerm, or as sixel images in Windows Terminal
+(PDFVIEW_GRAPHICS=iterm or sixel picks one by hand). Position, zoom and colours are kept in ~/.local/state/pdfview.
 """
 
 import base64
@@ -35,6 +36,9 @@ THEMES = {"original": None, "paper": (0x5F4B32, 0xFBF0D9), "dark": "dark"}
 # Charcoal (Google's dark-surface grey) paper with pure white text.
 DARK_PAPER, DARK_TEXT = 0x202124, 0xFFFFFF
 CACHE = os.path.expanduser("~/.cache/pdfview")
+# WezTerm shows PNGs (the iTerm2 image protocol); Windows Terminal (1.22 and later) shows sixel.
+GRAPHICS = os.environ.get("PDFVIEW_GRAPHICS") or (
+    "sixel" if os.environ.get("WT_SESSION") and os.environ.get("TERM_PROGRAM") != "WezTerm" else "iterm")
 ZOOM_STEP = 1.2
 PAN_STEP = 1 / 25  # share of the window width one sideways key moves; the wheel moves half that
 MAX_ZOOM = 3  # times the window width
@@ -110,6 +114,54 @@ def dark_page(pix, page, clip, scale, table):
     return pymupdf.Pixmap(pymupdf.csRGB, pix.width, pix.height, np.ascontiguousarray(out).tobytes(), 0)
 
 
+SIXEL_BITS = (1 << np.arange(6, dtype=np.uint8))[:, None]
+
+
+def sixel(pix):
+    """A pixmap as a sixel image, its height cut to a multiple of 6 (one sixel band).
+
+    Colours are binned to 6 bits a channel; the 256 commonest bins become the palette,
+    each the average of the pixels in it (a text page has few enough that every shade
+    of its anti-aliasing is kept exactly), and any other bin maps to the nearest.
+    """
+    h = pix.height // 6 * 6
+    a = np.frombuffer(pix.samples, np.uint8).reshape(pix.height, pix.width, pix.n)[:h, :, :3]
+    q = (a >> 2).astype(np.uint32)
+    bins = ((q[..., 0] << 12) | (q[..., 1] << 6) | q[..., 2]).ravel()
+    counts = np.bincount(bins, minlength=1 << 18)
+    used = np.flatnonzero(counts)
+    pal = used if len(used) <= 256 else used[np.argsort(counts[used])[::-1][:256]]
+    flat = a.reshape(-1, 3)
+    means = np.stack([np.bincount(bins, flat[:, k], minlength=1 << 18) for k in range(3)], -1)
+    P = (means[pal] / counts[pal, None]).round().astype(np.int32)
+    U = np.stack([(used >> 12) & 63, (used >> 6) & 63, used & 63], -1).astype(np.int32) * 4 + 2
+    near = np.empty(len(used), np.uint8)
+    for i in range(0, len(used), 2048):
+        near[i:i + 2048] = ((U[i:i + 2048, None, :] - P[None]) ** 2).sum(-1).argmin(1)
+    lut = np.zeros(1 << 18, np.uint8)
+    lut[used] = near
+    idx = lut[bins].reshape(h, pix.width)
+    parts = [f'\x1bP0;1;0q"1;1;{pix.width};{h}']
+    parts += [f"#{i};2;{round(r / 2.55)};{round(g / 2.55)};{round(b / 2.55)}" for i, (r, g, b) in enumerate(P)]
+    for y in range(0, h, 6):
+        band = idx[y:y + 6]
+        for c in np.unique(band):
+            bits = ((band == c) * SIXEL_BITS).sum(0, dtype=np.uint8)
+            nz = np.flatnonzero(bits)
+            lo = int(nz[0])
+            seg = bits[lo:nz[-1] + 1] + 63
+            starts = np.concatenate(([0], np.flatnonzero(np.diff(seg)) + 1))
+            lens = np.diff(np.append(starts, len(seg))).tolist()
+            run = [f"#{c}", f"!{lo}?" if lo > 3 else "?" * lo]
+            for ch, n in zip(seg[starts].tobytes().decode("latin1"), lens):
+                run.append(f"!{n}{ch}" if n > 3 else ch * n)
+            run.append("$")
+            parts.append("".join(run))
+        parts.append("-")
+    parts.append("\x1b\\")
+    return "".join(parts).encode("latin1"), h
+
+
 def load_state():
     # fall back to the daily backup if the state file is unreadable
     state = {}
@@ -180,14 +232,30 @@ class Term:
 
     def measure(self):
         self.cols, self.rows = os.get_terminal_size(sys.stdout.fileno())
-        out("\x1b[16t")  # WezTerm answers with the cell size in pixels
+        if GRAPHICS == "sixel":
+            # Windows Terminal lays sixel out on a fixed 10x20 grid per cell, whatever the
+            # font, and stretches it to the real cells: pages are drawn on that grid (set
+            # the font's cellWidth/cellHeight to 10px/20px and it's pixel for pixel)
+            self.cell = (10, 20)
+            return
+        m = self.ask("\x1b[16t", r"\x1b\[6;(\d+);(\d+)t")  # the cell size in pixels
+        if m:
+            self.cell = (int(m.group(2)), int(m.group(1)))
+            return
+        m = self.ask("\x1b[14t", r"\x1b\[4;(\d+);(\d+)t")  # else the text area's size
+        if m and int(m.group(1)) and int(m.group(2)):
+            self.cell = (int(m.group(2)) // self.cols, int(m.group(1)) // self.rows)
+
+    def ask(self, query, answer):
+        """Send a query to the terminal; its answer matched against a pattern, or None."""
+        out(query)
         buf, end = "", time.monotonic() + 0.5
         while time.monotonic() < end and select.select([self.fd], [], [], 0.05)[0]:
             buf += os.read(self.fd, 256).decode(errors="ignore")
-            m = re.search(r"\x1b\[6;(\d+);(\d+)t", buf)
+            m = re.search(answer, buf)
             if m:
-                self.cell = (int(m.group(2)), int(m.group(1)))
-                break
+                return m
+        return None
 
     def keys(self, timeout):
         """Keys pressed since the last call, waiting up to timeout seconds."""
@@ -225,6 +293,9 @@ class Term:
         for row, col, png, w, h in placements:
             out(f"\x1b[{row};{col}H")
             time.sleep(FRAME)
+            if GRAPHICS == "sixel":
+                out(png.decode("latin1"))
+                continue
             data = base64.b64encode(png).decode()
             out(
                 f"\x1b]1337;File=inline=1;size={len(png)};width={w}px;height={h}px;"
@@ -361,7 +432,11 @@ class Reader:
             pix = dark_page(pix, page, clip or r, s, self.dark)
         elif THEMES[theme]:
             pix.tint_with(*THEMES[theme])
-        self.cache[key] = (pix.tobytes("png"), pix.width, pix.height)
+        if GRAPHICS == "sixel":
+            data, h = sixel(pix)
+            self.cache[key] = (data, pix.width, h)
+        else:
+            self.cache[key] = (pix.tobytes("png"), pix.width, pix.height)
         while len(self.cache) > 40:
             self.cache.pop(next(iter(self.cache)))
         return self.cache[key]

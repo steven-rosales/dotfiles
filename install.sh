@@ -119,11 +119,43 @@ if ! have latex2text; then
   uv tool install --quiet pylatexenc
 fi
 
+# clang-format, nvim's formatter for C on save (Mason's copy needs pip, which Ubuntu's python lacks)
+if ! have clang-format; then
+  say "installing clang-format"
+  uv tool install --quiet clang-format
+fi
+
 # 6. Link the configs and scripts into place
 link "$DOT/nvim" "$HOME/.config/nvim"
 link "$DOT/bin/pdfview" "$BIN/pdfview"
 link "$DOT/bin/books" "$BIN/books"
+link "$DOT/bin/book" "$BIN/book"
 link "$DOT/bin/latex-unicode" "$BIN/latex-unicode"
+
+# The bash prompt
+if ! grep -q 'dotfiles: prompt' "$HOME/.bashrc" 2>/dev/null; then
+  printf '\n[ -f "%s" ] && . "%s"  # dotfiles: prompt\n' "$DOT/bash/prompt.sh" "$DOT/bash/prompt.sh" >>"$HOME/.bashrc"
+  say "added the prompt to ~/.bashrc (open a new terminal)"
+fi
+
+# Claude Code's colors. Its settings file isn't in this repo; only the theme is set in it, and only
+# if you haven't picked one there.
+link "$DOT/claude/themes/opencode.json" "$HOME/.claude/themes/opencode.json"
+if have python3; then
+  python3 - "$HOME/.claude/settings.json" <<'EOF' || note "couldn't set Claude Code's theme; pick it with /theme"
+import json, os, sys
+path = sys.argv[1]
+settings = {}
+if os.path.exists(path):
+    with open(path, encoding="utf-8") as f:
+        settings = json.load(f)
+if "theme" not in settings:
+    settings["theme"] = "custom:opencode"
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(settings, f, indent=2, ensure_ascii=False)
+        f.write("\n")
+EOF
+fi
 
 # 7. WezTerm: on Windows (from WSL) copy the config to your Windows home; elsewhere link it
 if $is_wsl; then

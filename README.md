@@ -1,6 +1,6 @@
 # dotfiles
 
-Neovim, WezTerm and `pdfview`, a PDF reader for the terminal.
+Neovim, WezTerm, the bash prompt, Claude Code's colors, and `pdfview`, a PDF reader for the terminal.
 
 ## New machine
 
@@ -11,6 +11,9 @@ git clone https://github.com/steven-rosales/dotfiles ~/dotfiles
 
 On Windows, run it inside WSL. It copies the WezTerm config to `C:\Users\<you>\.wezterm.lua`.
 Install WezTerm itself with `winget install wez.wezterm`.
+
+On Linux, install WezTerm from https://wezterm.org/install/linux.html, and Node for the TypeScript
+language server and markdown math.
 
 `install.sh` installs what's missing:
 - git, curl, unzip, gcc, ripgrep, poppler and Neovim 0.10+, using apt, pacman, dnf or brew;
@@ -28,8 +31,10 @@ It is safe to run again.
 | Here | Linked to |
 | --- | --- |
 | `nvim/` | `~/.config/nvim` |
-| `bin/pdfview`, `bin/books`, `bin/latex-unicode` | `~/.local/bin/` |
+| `bin/pdfview`, `bin/books`, `bin/book`, `bin/latex-unicode` | `~/.local/bin/` |
 | `wezterm/wezterm.lua` | `~/.config/wezterm/wezterm.lua`, or copied to `C:\Users\<you>\.wezterm.lua` on Windows |
+| `bash/prompt.sh` | loaded by a line in `~/.bashrc` |
+| `claude/themes/opencode.json` | `~/.claude/themes/opencode.json` |
 
 On Windows the WezTerm config is a copy. Edit it here, then run `./install.sh` again.
 
