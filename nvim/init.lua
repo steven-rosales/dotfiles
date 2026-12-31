@@ -4,6 +4,9 @@ vim.g.mapleader = " "
 -- Line numbers count up/down from the cursor (for jumps like 5j), the cursor line shows its real number
 vim.opt.number = true
 vim.opt.relativenumber = true
+-- new panels open to the right of the current file, or below it
+vim.opt.splitright = true
+vim.opt.splitbelow = true
 
 -- Keep the cursor line in the middle of the screen while moving and scrolling
 vim.opt.scrolloff = 999
@@ -496,7 +499,64 @@ require('lazy').setup({
 	{
 		"nvim-lualine/lualine.nvim",
 		dependencies = { "nvim-tree/nvim-web-devicons" },
-		opts = { options = { theme = "terminal" } }, -- lua/lualine/themes/terminal.lua
+		opts = function()
+			-- The folders the file is in, in grey before its name: relay/src/runtime.rs.
+			-- Two of them, or three when the panel is wide enough, but never above the repo's own folder.
+			local function wide()
+				return vim.api.nvim_win_get_width(0) >= 90
+			end
+			local folders = {
+				function()
+					local dir = vim.fn.expand("%:p:~:h")
+					if vim.bo.buftype ~= "" or vim.fn.expand("%") == "" or dir == "/" then
+						return ""
+					end
+					local parts = vim.split(dir, "/")
+					-- looked up once per file, since the status line redraws all the time
+					if vim.b.repo_root == nil then
+						vim.b.repo_root = vim.fs.root(0, ".git") or ""
+					end
+					if vim.b.repo_root ~= "" then
+						local above = vim.fn.fnamemodify(vim.b.repo_root, ":~:h")
+						dir = vim.startswith(dir, above .. "/") and dir:sub(#above + 2) or dir
+						parts = vim.split(dir, "/")
+					end
+					local keep = wide() and 3 or 2
+					local shown = table.concat(vim.list_slice(parts, math.max(#parts - keep + 1, 1)), "/") .. "/"
+					return (shown:gsub("%%", "%%%%"))
+				end,
+				color = { fg = "#adadad" },
+				separator = "",
+				padding = { left = 1, right = 0 },
+			}
+			local name = {
+				"filename",
+				padding = { left = 0, right = 1 },
+				-- without folders in front (a new file, the sidebar), keep the usual space
+				fmt = function(text)
+					return folders[1]() == "" and " " .. text or text
+				end,
+			}
+			return {
+				options = { theme = "terminal" }, -- lua/lualine/themes/terminal.lua
+				sections = {
+					lualine_c = { folders, name },
+					-- left out of narrow panels, so the path fits
+					lualine_x = {
+						{ "encoding", cond = wide },
+						{ "fileformat", cond = wide },
+						{ "filetype", cond = wide },
+					},
+				},
+				-- the panels you're not in: the same, dimmer
+				inactive_sections = {
+					lualine_c = {
+						vim.tbl_extend("force", folders, { color = { fg = "#808080" } }),
+						vim.tbl_extend("force", name, { color = { fg = "#adadad" } }),
+					},
+				},
+			}
+		end,
 	},
 
 	-- Debugger (C, through gdb's built-in debug adapter; set up further down, near the C section).
