@@ -142,9 +142,9 @@ require('lazy').setup({
 		},
 	},
 
-	-- Theme: Catppuccin Mocha. Types are gold, functions blue, keywords purple, and names I make up
-	-- (variables, fields, parameters) white. The background, white, greys and peach highlights are
-	-- the terminal's (~/dotfiles/wezterm/wezterm.lua).
+	-- Theme: Catppuccin Mocha. Types are gold, functions blue, keywords purple, a function's
+	-- parameters soft red, and other names I make up (variables, fields) white. The background,
+	-- white, greys and peach highlights are the terminal's (~/dotfiles/wezterm/wezterm.lua).
 	{
 		"catppuccin/nvim",
 		name = "catppuccin",
@@ -189,16 +189,18 @@ require('lazy').setup({
 			},
 			custom_highlights = function(c)
 				local peach = c.peach
+				local soft_red = "#f38ba8" -- mocha's own red, not the lighter one above
 				return {
 					-- names I make up stay white; color is for the language's own words, types and functions
-					["@variable.parameter"] = { fg = c.text },
 					["@variable.member"] = { fg = c.text },
 					["@property"] = { fg = c.text },
 					["@lsp.type.variable"] = { fg = c.text },
-					["@lsp.type.parameter"] = { fg = c.text },
 					["@lsp.type.property"] = { fg = c.text },
 					["@module"] = { fg = c.text },
 					["@lsp.type.namespace"] = { fg = c.text },
+					-- parameters are red, also where the function uses them, to tell them from its own variables
+					["@variable.parameter"] = { fg = soft_red },
+					["@lsp.type.parameter"] = { fg = soft_red },
 					Operator = { fg = c.text },
 					["@operator"] = { fg = c.text },
 					-- every function is blue, built-in ones and macros too
