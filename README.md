@@ -35,8 +35,16 @@ It is safe to run again.
 | `wezterm/wezterm.lua` | `~/.config/wezterm/wezterm.lua`, or copied to `C:\Users\<you>\.wezterm.lua` on Windows |
 | `bash/prompt.sh` | loaded by a line in `~/.bashrc` |
 | `claude/themes/opencode.json` | `~/.claude/themes/opencode.json` |
+| `claude/mods/editor-colors/` | `~/.claude/skills/editor-colors` |
 
 On Windows the WezTerm config is a copy. Edit it here, then run `./install.sh` again.
+
+## Claude Code's code colors
+
+`claude/mods/editor-colors` draws Claude Code's code blocks and diffs with the colors of your nvim: it
+runs nvim in the background to read them, so new sessions follow whatever theme nvim has. Code it can't
+color (no treesitter parser for the language, no nvim) keeps Claude Code's own colors.
+To turn it off, delete `~/.claude/skills/editor-colors`.
 
 ## Reader
 

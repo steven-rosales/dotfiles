@@ -140,6 +140,8 @@ fi
 # Claude Code's colors. Its settings file isn't in this repo; only the theme is set in it, and only
 # if you haven't picked one there.
 link "$DOT/claude/themes/opencode.json" "$HOME/.claude/themes/opencode.json"
+# Code blocks and diffs in nvim's colors: Claude Code loads the mods it finds in its skills folder
+link "$DOT/claude/mods/editor-colors" "$HOME/.claude/skills/editor-colors"
 if have python3; then
   python3 - "$HOME/.claude/settings.json" <<'EOF' || note "couldn't set Claude Code's theme; pick it with /theme"
 import json, os, sys
