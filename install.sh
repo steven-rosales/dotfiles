@@ -128,7 +128,6 @@ fi
 # 6. Link the configs and scripts into place
 link "$DOT/nvim" "$HOME/.config/nvim"
 link "$DOT/bin/pdfview" "$BIN/pdfview"
-link "$DOT/bin/books" "$BIN/books"
 link "$DOT/bin/book" "$BIN/book"
 link "$DOT/bin/latex-unicode" "$BIN/latex-unicode"
 
@@ -232,6 +231,6 @@ fi
 
 # 9. Books
 books="${BOOKS:-$HOME/sandbox/books}"
-[ -d "$books" ] || note "put your PDFs in $books (or set BOOKS=...), then run: books"
+[ -d "$books" ] || note "put your PDFs in $books (or set BOOKS=...), then run: book"
 
 say "done"

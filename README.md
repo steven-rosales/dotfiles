@@ -31,7 +31,7 @@ It is safe to run again.
 | Here | Linked to |
 | --- | --- |
 | `nvim/` | `~/.config/nvim` |
-| `bin/pdfview`, `bin/books`, `bin/book`, `bin/latex-unicode` | `~/.local/bin/` |
+| `bin/pdfview`, `bin/book`, `bin/latex-unicode` | `~/.local/bin/` |
 | `wezterm/wezterm.lua` | `~/.config/wezterm/wezterm.lua`, or copied to `C:\Users\<you>\.wezterm.lua` on Windows |
 | `bash/prompt.sh` | loaded by a line in `~/.bashrc` |
 | `claude/themes/opencode.json` | `~/.claude/themes/opencode.json` |
@@ -40,7 +40,7 @@ On Windows the WezTerm config is a copy. Edit it here, then run `./install.sh` a
 
 ## Reader
 
-- `books` opens `~/sandbox/books`; set `BOOKS=...` to read a different folder.
+- `book` opens `~/sandbox/books`; set `BOOKS=...` to read a different folder.
 - `pdfview file.pdf` opens a single book.
 - Press `?` while reading to see the keys.
 - Reading positions are saved in `~/.local/state/pdfview/`, which is not in this repo.

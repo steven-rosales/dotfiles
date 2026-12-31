@@ -1,3 +1,0 @@
-#!/bin/sh
-# Pick a book from ~/sandbox/books (or $BOOKS) and read it (q in a book comes back to the list)
-exec "$HOME/.local/bin/pdfview" "${BOOKS:-$HOME/sandbox/books}" "$@"
